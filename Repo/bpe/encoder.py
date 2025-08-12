@@ -25,10 +25,13 @@ class Encoder:
     def __init__(self, vocab_size=8192, pct_bpe=0.5, word_tokenizer=wordpunct_tokenize, 
                  silent=False, ngram_min=2, ngram_max=4, batch_size=1000000, required_tokens=None,
                  EOW=DEFAULT_EOW, SOW=DEFAULT_SOW, UNK=DEFAULT_UNK, PAD=DEFAULT_PAD):
-        if vocab_size < 1:
+        if vocab_size < 0:
             raise ValueError('vocab size must be greater than 0.')
 
-        self.word_vocab_size = max([int(vocab_size * (1 - pct_bpe)), len(required_tokens or [])])
+        if vocab_size >= 1:
+            raise ValueError('vocab size must be less than 1')
+
+        self.word_vocab_size = max([int(vocab_size * (1 - pct_bpe)), 0])
         self.bpe_vocab_size = vocab_size - self.word_vocab_size
         self.word_tokenizer = word_tokenizer
         self.word_vocab = {}  # type: Dict[str, int]
@@ -39,13 +42,9 @@ class Encoder:
         self.ngram_min = ngram_min
         self.ngram_max = ngram_max
         self.batch_size = batch_size
-        self.required_tokens = required_tokens
-        self.EOW = EOW
-        self.SOW = SOW
+        self.required_tokens = []
         self.eow_len = len(EOW)
         self.sow_len = len(SOW)
-        self.UNK = UNK
-        self.PAD = PAD
 
     def byte_pair_counts(self, words):
         # type: (Encoder, Iterable[str]) -> Iterable[Counter]
@@ -62,22 +61,20 @@ class Encoder:
                 for ngram in ngrams:
                     bp_counts[''.join(ngram)] += count
 
-            if self.EOW in bp_counts:
-                del bp_counts[self.EOW]
+            if '</w>' in bp_counts:
+                del bp_counts['</w>']
             yield bp_counts
 
     def count_tokens(self, words):
         # type: (Encoder, Iterable[str]) -> Dict[str, int]
         """ Count tokens into a BPE vocab """
         token_counts = Counter(self._progress_bar(words))
-        return {' '.join(token) + ' ' + self.EOW: count for token, count in token_counts.items()}
+        return {' '.join(token) + ' ' + '</w>': count for token, count in token_counts.items()}
 
     def learn_word_vocab(self, sentences):
         # type: (Encoder, Iterable[str]) -> Dict[str, int]
         """ Build vocab from self.word_vocab_size most common tokens in provided sentences """
         word_counts = Counter(word for word in toolz.concat(map(self.word_tokenizer, sentences)))
-        for token in set(self.required_tokens or []):
-            word_counts[token] = int(2**63)
         sorted_word_counts = sorted(word_counts.items(), key=lambda p: -p[1])
         return {word: idx for idx, (word, count) in enumerate(sorted_word_counts[:self.word_vocab_size])}
 
@@ -85,8 +82,6 @@ class Encoder:
         # type: (Encoder, Iterable[str]) -> Dict[str, int]
         """ Learns a vocab of byte pair encodings """
         vocab = Counter()  # type: Counter
-        for token in [self.UNK, self.SOW, self.EOW, self.PAD]:
-            vocab[token] = int(2**63)
         for idx, byte_pair_count in enumerate(self.byte_pair_counts(words)):
             for byte_pair, count in byte_pair_count.items():
                 vocab[byte_pair] += count
@@ -125,7 +120,7 @@ class Encoder:
         # type: (Encoder, str) -> List[str]
         """ Tokenizes inside an unknown token using BPE """
         end_idx = min([len(word), self.ngram_max])
-        sw_tokens = [self.SOW]
+        sw_tokens = []
         start_idx = 0
 
         while start_idx < len(word):
@@ -135,13 +130,13 @@ class Encoder:
                 start_idx = end_idx
                 end_idx = min([len(word), start_idx + self.ngram_max])
             elif len(subword) == 1:
-                sw_tokens.append(self.UNK)
+                sw_tokens.append('<unk/>')  # Changed from self.UNK
                 start_idx = end_idx
                 end_idx = min([len(word), start_idx + self.ngram_max])
             else:
                 end_idx -= 1
 
-        sw_tokens.append(self.EOW)
+        sw_tokens.append('</w>')  # Changed from self.EOW
         return sw_tokens
 
     def tokenize(self, sentence):
@@ -165,18 +160,33 @@ class Encoder:
         for sentence in sentences:
             encoded = []
             tokens = list(self.tokenize(sentence.lower().strip()))
+
+            if not tokens:
+                yield [-1]
+                continue
+
             for token in tokens:
                 if token in self.word_vocab:
                     encoded.append(self.word_vocab[token])
                 elif token in self.bpe_vocab:
                     encoded.append(self.bpe_vocab[token])
                 else:
-                    encoded.append(self.bpe_vocab[self.UNK])
+                    if '<unk/>' in self.bpe_vocab:
+                        encoded.append(self.bpe_vocab['<unk/>'])
+                    else:
+                        encoded.append(-1)
 
             if fixed_length is not None:
+                if len(encoded) == 0:
+                    yield [-1] * fixed_length
+                    continue
+
                 encoded = encoded[:fixed_length]
                 while len(encoded) < fixed_length:
-                    encoded.append(self.word_vocab[self.PAD])
+                    if '<pad/>' in self.word_vocab:
+                        encoded.append(self.word_vocab['<pad/>'])
+                    else:
+                        encoded.append(-1)  # Invalid token ID
 
             yield encoded[::direction]
 
@@ -189,12 +199,12 @@ class Encoder:
             rebuilding_word = False
             current_word = ''
             for idx in row:
-                if self.inverse_bpe_vocab.get(idx) == self.SOW:
+                if self.inverse_bpe_vocab.get(idx) == '<w>':  # Changed from self.SOW
                     if rebuilding_word:
                         raise ValueError('Encountered second SOW token before EOW.')
                     rebuilding_word = True
 
-                elif self.inverse_bpe_vocab.get(idx) == self.EOW:
+                elif self.inverse_bpe_vocab.get(idx) == '</w>':  # Changed from self.EOW
                     if not rebuilding_word:
                         raise ValueError('Encountered EOW without matching SOW.')
                     rebuilding_word = False
