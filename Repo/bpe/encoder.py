@@ -25,12 +25,13 @@ class Encoder:
     def __init__(self, vocab_size=8192, pct_bpe=0.5, word_tokenizer=wordpunct_tokenize, 
                  silent=False, ngram_min=2, ngram_max=4, batch_size=1000000, required_tokens=None,
                  EOW=DEFAULT_EOW, SOW=DEFAULT_SOW, UNK=DEFAULT_UNK, PAD=DEFAULT_PAD):
-        if vocab_size < 0:
+        if vocab_size < 1:
             raise ValueError('vocab size must be greater than 0.')
 
-        if vocab_size >= 1:
-            raise ValueError('vocab size must be less than 1')
-
+        self.EOW = EOW
+        self.SOW = SOW
+        self.UNK = UNK
+        self.PAD = PAD
         self.word_vocab_size = max([int(vocab_size * (1 - pct_bpe)), 0])
         self.bpe_vocab_size = vocab_size - self.word_vocab_size
         self.word_tokenizer = word_tokenizer
@@ -42,7 +43,7 @@ class Encoder:
         self.ngram_min = ngram_min
         self.ngram_max = ngram_max
         self.batch_size = batch_size
-        self.required_tokens = []
+        self.required_tokens = required_tokens or []
         self.eow_len = len(EOW)
         self.sow_len = len(SOW)
 
@@ -61,22 +62,42 @@ class Encoder:
                 for ngram in ngrams:
                     bp_counts[''.join(ngram)] += count
 
-            if '</w>' in bp_counts:
-                del bp_counts['</w>']
+            if self.EOW in bp_counts:
+                del bp_counts[self.EOW]
             yield bp_counts
 
     def count_tokens(self, words):
         # type: (Encoder, Iterable[str]) -> Dict[str, int]
         """ Count tokens into a BPE vocab """
         token_counts = Counter(self._progress_bar(words))
-        return {' '.join(token) + ' ' + '</w>': count for token, count in token_counts.items()}
+        return {' '.join(token) + ' ' + self.EOW: count for token, count in token_counts.items()}
 
     def learn_word_vocab(self, sentences):
         # type: (Encoder, Iterable[str]) -> Dict[str, int]
         """ Build vocab from self.word_vocab_size most common tokens in provided sentences """
         word_counts = Counter(word for word in toolz.concat(map(self.word_tokenizer, sentences)))
+
+        # Ensure required tokens are included
+        for token in self.required_tokens:
+            if token not in word_counts:
+                word_counts[token] = 0
+
         sorted_word_counts = sorted(word_counts.items(), key=lambda p: -p[1])
-        return {word: idx for idx, (word, count) in enumerate(sorted_word_counts[:self.word_vocab_size])}
+
+        # Build vocab ensuring required tokens are included
+        vocab = {}
+        # First add required tokens
+        for idx, token in enumerate(self.required_tokens):
+            vocab[token] = idx
+
+        # Then add most common words up to vocab size
+        idx = len(self.required_tokens)
+        for word, count in sorted_word_counts:
+            if word not in vocab and idx < self.word_vocab_size:
+                vocab[word] = idx
+                idx += 1
+
+        return vocab
 
     def learn_bpe_vocab(self, words):
         # type: (Encoder, Iterable[str]) -> Dict[str, int]
@@ -89,8 +110,26 @@ class Encoder:
             if (idx + 1) % 10000 == 0:
                 self.trim_vocab(10 * self.bpe_vocab_size, vocab)
 
-        sorted_bpe_counts = sorted(vocab.items(), key=lambda p: -p[1])[:self.bpe_vocab_size]
-        return {bp: idx + self.word_vocab_size for idx, (bp, count) in enumerate(sorted_bpe_counts)}
+        sorted_bpe_counts = sorted(vocab.items(), key=lambda p: -p[1])
+
+        # Build BPE vocab ensuring special tokens are included
+        bpe_vocab = {}
+        idx = self.word_vocab_size
+
+        # Add special tokens first if not already in word vocab
+        special_tokens = [self.SOW, self.EOW, self.UNK]
+        for token in special_tokens:
+            if token not in self.word_vocab:
+                bpe_vocab[token] = idx
+                idx += 1
+
+        # Add learned BPE tokens
+        for bp, count in sorted_bpe_counts:
+            if bp not in bpe_vocab and len(bpe_vocab) < self.bpe_vocab_size:
+                bpe_vocab[bp] = idx
+                idx += 1
+
+        return bpe_vocab
 
     def fit(self, text):
         # type: (Encoder, Iterable[str]) -> None
@@ -120,7 +159,7 @@ class Encoder:
         # type: (Encoder, str) -> List[str]
         """ Tokenizes inside an unknown token using BPE """
         end_idx = min([len(word), self.ngram_max])
-        sw_tokens = []
+        sw_tokens = [self.SOW]  # Start with SOW marker
         start_idx = 0
 
         while start_idx < len(word):
@@ -130,13 +169,13 @@ class Encoder:
                 start_idx = end_idx
                 end_idx = min([len(word), start_idx + self.ngram_max])
             elif len(subword) == 1:
-                sw_tokens.append('<unk/>')  # Changed from self.UNK
+                sw_tokens.append(self.UNK)
                 start_idx = end_idx
                 end_idx = min([len(word), start_idx + self.ngram_max])
             else:
                 end_idx -= 1
 
-        sw_tokens.append('</w>')  # Changed from self.EOW
+        sw_tokens.append(self.EOW)
         return sw_tokens
 
     def tokenize(self, sentence):
@@ -161,30 +200,54 @@ class Encoder:
             encoded = []
             tokens = list(self.tokenize(sentence.lower().strip()))
 
-            if not tokens:
-                yield [-1]
-                continue
-
             for token in tokens:
                 if token in self.word_vocab:
                     encoded.append(self.word_vocab[token])
                 elif token in self.bpe_vocab:
                     encoded.append(self.bpe_vocab[token])
                 else:
-                    if '<unk/>' in self.bpe_vocab:
-                        encoded.append(self.bpe_vocab['<unk/>'])
+                    # Try to encode special tokens
+                    if token == self.UNK:
+                        if self.UNK in self.bpe_vocab:
+                            encoded.append(self.bpe_vocab[self.UNK])
+                        elif self.UNK in self.word_vocab:
+                            encoded.append(self.word_vocab[self.UNK])
+                        else:
+                            encoded.append(-1)
+                    elif token == self.SOW:
+                        if self.SOW in self.bpe_vocab:
+                            encoded.append(self.bpe_vocab[self.SOW])
+                        elif self.SOW in self.word_vocab:
+                            encoded.append(self.word_vocab[self.SOW])
+                        else:
+                            continue  # Skip SOW if not in vocab
+                    elif token == self.EOW:
+                        if self.EOW in self.bpe_vocab:
+                            encoded.append(self.bpe_vocab[self.EOW])
+                        elif self.EOW in self.word_vocab:
+                            encoded.append(self.word_vocab[self.EOW])
+                        else:
+                            continue  # Skip EOW if not in vocab
                     else:
                         encoded.append(-1)
 
             if fixed_length is not None:
                 if len(encoded) == 0:
-                    yield [-1] * fixed_length
+                    # Fill with PAD tokens
+                    pad_idx = -1
+                    if self.PAD in self.word_vocab:
+                        pad_idx = self.word_vocab[self.PAD]
+                    elif self.PAD in self.bpe_vocab:
+                        pad_idx = self.bpe_vocab[self.PAD]
+                    yield [pad_idx] * fixed_length
                     continue
 
                 encoded = encoded[:fixed_length]
                 while len(encoded) < fixed_length:
-                    if '<pad/>' in self.word_vocab:
-                        encoded.append(self.word_vocab['<pad/>'])
+                    if self.PAD in self.word_vocab:
+                        encoded.append(self.word_vocab[self.PAD])
+                    elif self.PAD in self.bpe_vocab:
+                        encoded.append(self.bpe_vocab[self.PAD])
                     else:
                         encoded.append(-1)  # Invalid token ID
 
@@ -195,30 +258,51 @@ class Encoder:
         """ Turns token indexes back into space-joined text. """
         for row in rows:
             words = []
-
             rebuilding_word = False
             current_word = ''
+
             for idx in row:
-                if self.inverse_bpe_vocab.get(idx) == '<w>':  # Changed from self.SOW
+                if idx == -1:
+                    continue  # Skip invalid tokens
+
+                token = None
+                if idx in self.inverse_word_vocab:
+                    token = self.inverse_word_vocab[idx]
+                elif idx in self.inverse_bpe_vocab:
+                    token = self.inverse_bpe_vocab[idx]
+
+                if token is None:
+                    continue
+
+                # Check for special tokens
+                if token == self.SOW:
                     if rebuilding_word:
-                        raise ValueError('Encountered second SOW token before EOW.')
+                        # Finish current word if we hit a new SOW
+                        if current_word:
+                            words.append(current_word)
+                            current_word = ''
                     rebuilding_word = True
-
-                elif self.inverse_bpe_vocab.get(idx) == '</w>':  # Changed from self.EOW
-                    if not rebuilding_word:
-                        raise ValueError('Encountered EOW without matching SOW.')
+                elif token == self.EOW:
+                    if rebuilding_word and current_word:
+                        words.append(current_word)
+                        current_word = ''
                     rebuilding_word = False
-                    words.append(current_word)
-                    current_word = ''
-
-                elif rebuilding_word and (idx in self.inverse_bpe_vocab):
-                    current_word += self.inverse_bpe_vocab[idx]
-
-                elif idx in self.inverse_word_vocab:
-                    words.append(self.inverse_word_vocab[idx])
-
+                elif token == self.PAD:
+                    continue  # Skip padding tokens
+                elif token == self.UNK:
+                    if rebuilding_word:
+                        current_word += self.UNK
+                    else:
+                        words.append(self.UNK)
+                elif rebuilding_word:
+                    current_word += token
                 else:
-                    raise RuntimeError("Unable to unpack token IDX {}!".format(idx))
+                    # It's a word token
+                    words.append(token)
+
+            # Handle any remaining word being built
+            if rebuilding_word and current_word:
+                words.append(current_word)
 
             yield ' '.join(words)
 
