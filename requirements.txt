@@ -1,0 +1,11 @@
+# Core dependencies
+nltk
+tqdm
+toolz
+
+# Development dependencies
+pytest
+hypothesis
+mypy
+setuptools
+wheel
